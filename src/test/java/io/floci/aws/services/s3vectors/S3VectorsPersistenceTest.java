@@ -3,7 +3,9 @@ package io.floci.aws.services.s3vectors;
 import io.floci.aws.core.common.RegionResolver;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
+import io.floci.aws.services.s3vectors.model.TextSearchConfiguration;
 import io.floci.aws.services.s3vectors.model.VectorBucket;
+import io.floci.aws.services.s3vectors.model.VectorData;
 import io.floci.aws.services.s3vectors.model.VectorIndex;
 import io.floci.aws.testing.StorageTestBackends;
 import io.floci.core.storage.StorageBackend;
@@ -86,6 +88,44 @@ class S3VectorsPersistenceTest {
             assertEquals("ENHANCED", restarted.getIndex("bucket", "updated", REGION).getIndexMode());
             restarted.updateIndexMode("bucket", "updated", "CLASSIC", REGION);
             assertEquals("CLASSIC", restarted.getIndex("bucket", "updated", REGION).getIndexMode());
+        } finally {
+            StorageTestBackends.close(second);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"persistent", "hybrid", "wal"})
+    void textSearchConfigurationsSurviveStorageReload(String mode, @TempDir Path directory) {
+        Path snapshot = directory.resolve("s3vectors.json");
+        Clock clock = Clock.fixed(S3VectorsService.ENHANCED_BY_DEFAULT_SINCE, ZoneOffset.UTC);
+        StorageBackend<String, VectorBucket> first = open(mode, snapshot);
+        try {
+            S3VectorsService service = service(first, clock);
+            service.createVectorBucket("bucket", null, REGION);
+            service.createIndex("bucket", "index", 2, "float32", "euclidean", List.of("body"),
+                    List.of(new TextSearchConfiguration("body", "en", null)), null, Map.of(), REGION);
+            service.updateMetadataConfiguration("bucket", "index",
+                    List.of(new TextSearchConfiguration("title", null, null)), null, REGION);
+            service.putVectors("bucket", "index", List.of(
+                    new VectorData("guide", List.of(1.0f, 0.0f), Map.of("title", "Guide", "body", "Running pumps")),
+                    new VectorData("notes", List.of(0.0f, 1.0f), Map.of("title", "Notes", "body", "Idle"))), REGION);
+        } finally {
+            StorageTestBackends.close(first);
+        }
+        StorageBackend<String, VectorBucket> second = open(mode, snapshot);
+        try {
+            S3VectorsService restarted = service(second, clock);
+            List<TextSearchConfiguration> configurations =
+                    restarted.getIndex("bucket", "index", REGION).getTextSearchConfigurations();
+            assertEquals(List.of("body", "title"),
+                    configurations.stream().map(TextSearchConfiguration::getMetadataKey).toList());
+            assertEquals("en", configurations.getFirst().getLanguage());
+            assertNull(configurations.getLast().getLanguage());
+            assertEquals(List.of("ACTIVE", "ACTIVE"),
+                    configurations.stream().map(TextSearchConfiguration::getStatus).toList());
+            assertEquals(List.of("guide"), restarted.queryVectors("bucket", "index", null,
+                            List.of(new S3VectorsService.QueryText("body", "the pump runs")), null, null, 5, REGION)
+                    .stream().map(result -> result.getVector().getKey()).toList());
         } finally {
             StorageTestBackends.close(second);
         }

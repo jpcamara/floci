@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Vendor the S3 Vectors request constraints of the operations creating a vector bucket or index, and of those
-setting or querying in an index mode, from botocore's Apache-2.0 service model.
+setting or querying in an index mode or with text search configurations, from botocore's Apache-2.0 service model.
 
-S3VectorsRequestShapes checks the encryption configuration and the index mode those operations take through
-RequestConstraintCheck using the model's types, bounds, patterns and enums.
+S3VectorsRequestShapes checks the encryption configuration, the index mode, the text search configurations and the
+query texts those operations take through RequestConstraintCheck using the model's types, bounds, patterns and
+enums.
 
 Run from anywhere in the repo:
     python3 tools/aws/regen_s3vectors_shapes.py
@@ -25,6 +26,7 @@ OPERATIONS = (
     "PutVectorBucketDefaultIndexMode",
     "QueryVectors",
     "UpdateIndexMode",
+    "UpdateMetadataConfiguration",
 )
 
 

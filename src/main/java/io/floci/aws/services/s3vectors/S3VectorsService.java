@@ -9,6 +9,7 @@ import io.floci.aws.core.common.SmithyValidationErrors;
 import io.floci.aws.core.common.StoredResourceArns;
 import io.floci.aws.core.storage.AccountAwareStorageBackend;
 import io.floci.aws.core.storage.StorageFactory;
+import io.floci.aws.services.s3vectors.model.TextSearchConfiguration;
 import io.floci.aws.services.s3vectors.model.VectorBucket;
 import io.floci.aws.services.s3vectors.model.VectorData;
 import io.floci.aws.services.s3vectors.model.VectorIndex;
@@ -27,6 +28,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -68,6 +70,19 @@ public class S3VectorsService implements StoredResourceArns {
      * UpdateIndexMode). The references name the day and no time, so it starts at midnight UTC here.
      */
     static final Instant ENHANCED_BY_DEFAULT_SINCE = Instant.parse("2026-09-30T00:00:00Z");
+    /** The status of a text search configuration that serves queries. Floci searches the text at query time. */
+    private static final String ACTIVE = "ACTIVE";
+    /** The text search configurations an index takes (the user guide's "Limitations and restrictions"). */
+    private static final int MAX_TEXT_SEARCH_CONFIGURATIONS = 10;
+    /**
+     * Full-text search is for an {@code ENHANCED} index only, its configuration and its queries both (the API
+     * reference's UpdateMetadataConfiguration and QueryVectors). The references give no message, so these are
+     * Floci's.
+     */
+    private static final String CONFIGURATION_NEEDS_ENHANCED =
+            "Text search configurations require an index in ENHANCED mode";
+    private static final String SEARCH_NEEDS_ENHANCED =
+            "Full-text and hybrid search require an index in ENHANCED mode";
     /** What a vector bucket's ARN resource starts with, its name following. */
     private static final String BUCKET_RESOURCE = "bucket/";
     /** What follows a bucket's ARN in the ARN of one of its indexes, the index's name following. */
@@ -460,6 +475,18 @@ public class S3VectorsService implements StoredResourceArns {
     public VectorIndex createIndex(String bucketName, String indexName, int dimension, String dataType,
                                    String distanceMetric, List<String> nonFilterableMetadataKeys,
                                    Object encryptionConfiguration, Map<String, String> tags, String region) {
+        return createIndex(bucketName, indexName, dimension, dataType, distanceMetric, nonFilterableMetadataKeys,
+                List.of(), encryptionConfiguration, tags, region);
+    }
+
+    /**
+     * As above, with the metadata keys the index makes full-text searchable, which only an {@code ENHANCED} index
+     * takes: the bucket's default index mode must be {@code ENHANCED}. A key may be non-filterable too.
+     */
+    public VectorIndex createIndex(String bucketName, String indexName, int dimension, String dataType,
+                                   String distanceMetric, List<String> nonFilterableMetadataKeys,
+                                   List<TextSearchConfiguration> textSearchConfigurations,
+                                   Object encryptionConfiguration, Map<String, String> tags, String region) {
         requireValidName(indexName, "indexName", "Invalid index name");
         validateTags(tags);
         if (dimension < 1 || dimension > 4096) {
@@ -477,11 +504,15 @@ public class S3VectorsService implements StoredResourceArns {
             throw new AwsException("ValidationException",
                     "NonFilterableMetadataKeys must contain at most 10 unique keys of 1 to 63 characters.", 400);
         }
+        List<TextSearchConfiguration> searchable = activated(textSearchConfigurations);
 
         synchronized (lockFor(bucketName, region)) {
             VectorBucket bucket = getVectorBucket(bucketName, region);
             if (bucket.getIndexes().containsKey(indexName)) {
                 throw new AwsException("ConflictException", INDEX_EXISTS, 409);
+            }
+            if (!searchable.isEmpty() && !ENHANCED.equals(bucket.getDefaultIndexMode())) {
+                throw new AwsException("ValidationException", CONFIGURATION_NEEDS_ENHANCED, 400);
             }
 
             String arn = buildIndexArn(region, bucketName, indexName);
@@ -489,6 +520,7 @@ public class S3VectorsService implements StoredResourceArns {
             index.setCreationTime(clock.instant());
             index.setIndexMode(bucket.getDefaultIndexMode());
             index.setNonFilterableMetadataKeys(List.copyOf(nonFilterableMetadataKeys));
+            index.setTextSearchConfigurations(searchable);
             index.setEncryptionConfiguration(encryptionConfiguration != null
                     ? encryptionConfiguration : bucket.getEncryptionConfiguration());
             index.setTags(new ConcurrentHashMap<>(tags));
@@ -540,10 +572,84 @@ public class S3VectorsService implements StoredResourceArns {
             VectorBucket bucket = getVectorBucket(bucketName, region);
             VectorIndex index = getIndex(bucket, indexName);
             requireClassicAllowed(bucket, indexMode);
+            if (CLASSIC.equals(indexMode) && !index.getTextSearchConfigurations().isEmpty()) {
+                throw new AwsException("ValidationException", CONFIGURATION_NEEDS_ENHANCED, 400);
+            }
             index.setIndexMode(indexMode);
             store.put(buildStorageKey(region, bucketName), bucket);
             LOG.infov("Set index mode {0} on Index: {1}", indexMode, indexName);
         }
+    }
+
+    /**
+     * Adds text search configurations to an {@code ENHANCED} index, or deletes those of the metadata keys
+     * {@code delete} names: a request gives one of the two, the other null. An added key is searchable at once,
+     * with the text its vectors already hold, so its status is {@code ACTIVE} where AWS answers {@code BUILDING}
+     * until its backfill ends. A configuration cannot be changed once made, so a key that has one is refused with a
+     * ConflictException, and a key to delete that has none with a ValidationException; the references give no
+     * message for these or for the other refusals here, so the wording is Floci's.
+     */
+    public VectorIndex updateMetadataConfiguration(String bucketName, String indexName,
+                                                   List<TextSearchConfiguration> add, List<String> delete,
+                                                   String region) {
+        if ((add == null) == (delete == null)) {
+            throw new AwsException("ValidationException", "Must specify either add or delete but not both", 400);
+        }
+        List<TextSearchConfiguration> added = add == null ? List.of() : activated(add);
+        if (delete != null) {
+            requireDistinctKeys(delete);
+        }
+        synchronized (lockFor(bucketName, region)) {
+            VectorBucket bucket = getVectorBucket(bucketName, region);
+            VectorIndex index = getIndex(bucket, indexName);
+            if (!ENHANCED.equals(index.getIndexMode())) {
+                throw new AwsException("ValidationException", CONFIGURATION_NEEDS_ENHANCED, 400);
+            }
+            List<TextSearchConfiguration> configurations = new ArrayList<>(index.getTextSearchConfigurations());
+            for (TextSearchConfiguration configuration : added) {
+                if (searchable(index, configuration.getMetadataKey()).isPresent()) {
+                    throw new AwsException("ConflictException", "A text search configuration already exists for "
+                            + "metadata key " + configuration.getMetadataKey(), 409);
+                }
+                configurations.add(configuration);
+            }
+            if (configurations.size() > MAX_TEXT_SEARCH_CONFIGURATIONS) {
+                throw new AwsException("ValidationException", "An index takes at most "
+                        + MAX_TEXT_SEARCH_CONFIGURATIONS + " text search configurations", 400);
+            }
+            for (String metadataKey : delete == null ? List.<String>of() : delete) {
+                if (!configurations.removeIf(configuration -> configuration.getMetadataKey().equals(metadataKey))) {
+                    throw new AwsException("ValidationException",
+                            "No text search configuration exists for metadata key " + metadataKey, 400);
+                }
+            }
+            index.setTextSearchConfigurations(List.copyOf(configurations));
+            store.put(buildStorageKey(region, bucketName), bucket);
+            LOG.infov("Updated text search configurations of Index: {0}", indexName);
+            return index;
+        }
+    }
+
+    /** {@code requested} as an index keeps them, one for a metadata key and each serving queries. */
+    private static List<TextSearchConfiguration> activated(List<TextSearchConfiguration> requested) {
+        requireDistinctKeys(requested.stream().map(TextSearchConfiguration::getMetadataKey).toList());
+        return requested.stream()
+                .map(configuration -> new TextSearchConfiguration(configuration.getMetadataKey(),
+                        configuration.getLanguage(), ACTIVE))
+                .toList();
+    }
+
+    private static void requireDistinctKeys(List<String> metadataKeys) {
+        if (new HashSet<>(metadataKeys).size() != metadataKeys.size()) {
+            throw new AwsException("ValidationException",
+                    "Must specify no more than one text search configuration for each metadata key", 400);
+        }
+    }
+
+    private static Optional<TextSearchConfiguration> searchable(VectorIndex index, String metadataKey) {
+        return index.getTextSearchConfigurations().stream()
+                .filter(configuration -> configuration.getMetadataKey().equals(metadataKey))
+                .findFirst();
     }
 
     public void replaceBucketTags(String bucketName, Map<String, String> tags, String region) {
@@ -899,42 +1005,132 @@ public class S3VectorsService implements StoredResourceArns {
      */
     public List<QueryResult> queryVectors(String bucketName, String indexName, List<Float> queryVector,
                                           Object filter, String queryMode, int topK, String region) {
+        return queryVectors(bucketName, indexName, queryVector, List.of(), filter, queryMode, topK, region);
+    }
+
+    /**
+     * As above, for a vector search, a full-text search or both. With {@code queryTexts} and no
+     * {@code queryVector}, the result is the {@code topK} vectors the filter matches with the highest BM25 score,
+     * the scores of the searched keys summed, a vector that holds no term of the query left out. With both, each
+     * search ranks its own {@code topK} and the result is the {@code topK} of their Reciprocal Rank Fusion, so a
+     * fused vector has a distance only when the vector search found it and BM25 scores only when the full-text
+     * search did. Vectors that rank alike come in the order of their keys.
+     *
+     * <p>A full-text search needs an {@code ENHANCED} index, whatever {@code queryMode} says, which is about the
+     * filter only, and each of its keys a text search configuration of the index, named once. The references give
+     * no message for these refusals or for a request with neither search, so the wording is Floci's.
+     */
+    public List<QueryResult> queryVectors(String bucketName, String indexName, List<Float> queryVector,
+                                          List<QueryText> queryTexts, Object filter, String queryMode, int topK,
+                                          String region) {
         VectorIndex index = getIndex(bucketName, indexName, region);
         if (CLASSIC.equals(queryMode) && ENHANCED.equals(index.getIndexMode())) {
             throw new AwsException("ValidationException",
                     "queryMode CLASSIC is not supported for an index in ENHANCED mode", 400);
         }
-        if (queryVector.size() != index.getDimension()) {
+        if (queryVector == null && queryTexts.isEmpty()) {
+            throw new AwsException("ValidationException", "Must specify queryVector, queryTexts or both", 400);
+        }
+        if (queryVector != null && queryVector.size() != index.getDimension()) {
             throw new AwsException("ValidationException",
                     "Query vector dimension " + queryVector.size() + " does not match index dimension " + index.getDimension(), 400);
         }
+        Map<String, TextSearchConfiguration> searched = searchedKeys(index, queryTexts);
 
         boolean enhanced = ENHANCED.equals(queryMode != null ? queryMode : index.getIndexMode());
         S3VectorsMetadataFilter metadataFilter = S3VectorsMetadataFilter.compile(filter, enhanced);
         validateFilterKeys(filter, index.getNonFilterableMetadataKeys());
-        String metric = index.getDistanceMetric() != null ? index.getDistanceMetric().toLowerCase() : "cosine";
-        List<QueryResult> results = new ArrayList<>();
-
-        for (VectorData v : index.getVectors().values()) {
-            if (!metadataFilter.matches(v.getMetadata())) {
-                continue;
-            }
-            double distance = 0.0;
-            switch (metric) {
-                case "euclidean":
-                    distance = calculateEuclideanDistance(queryVector, v.getData());
-                    break;
-                case "cosine":
-                default:
-                    distance = calculateCosineDistance(queryVector, v.getData());
-                    break;
-            }
-            results.add(new QueryResult(v, distance));
+        List<VectorData> matching = index.getVectors().values().stream()
+                .filter(vector -> metadataFilter.matches(vector.getMetadata()))
+                .toList();
+        if (queryTexts.isEmpty()) {
+            return nearest(index, matching, queryVector, topK);
         }
+        List<QueryResult> fullText = fullTextRanking(index, queryTexts, searched, matching, topK);
+        return queryVector == null ? fullText : fuse(nearest(index, matching, queryVector, topK), fullText, topK);
+    }
 
-        results.sort(Comparator.comparingDouble(QueryResult::getDistance));
+    /** The text search configuration of each metadata key {@code queryTexts} search. */
+    private static Map<String, TextSearchConfiguration> searchedKeys(VectorIndex index, List<QueryText> queryTexts) {
+        if (queryTexts.isEmpty()) {
+            return Map.of();
+        }
+        if (!ENHANCED.equals(index.getIndexMode())) {
+            throw new AwsException("ValidationException", SEARCH_NEEDS_ENHANCED, 400);
+        }
+        Map<String, TextSearchConfiguration> searched = new HashMap<>();
+        for (QueryText queryText : queryTexts) {
+            String metadataKey = queryText.metadataKey();
+            TextSearchConfiguration configuration = searchable(index, metadataKey)
+                    .orElseThrow(() -> new AwsException("ValidationException",
+                            "Metadata key " + metadataKey + " is not configured for full-text search", 400));
+            if (searched.put(metadataKey, configuration) != null) {
+                throw new AwsException("ValidationException",
+                        "queryTexts must not name metadata key " + metadataKey + " more than once", 400);
+            }
+        }
+        return searched;
+    }
 
-        return results.stream().limit(topK).collect(Collectors.toList());
+    private List<QueryResult> nearest(VectorIndex index, List<VectorData> vectors, List<Float> queryVector,
+                                      int topK) {
+        boolean euclidean = "euclidean".equalsIgnoreCase(index.getDistanceMetric());
+        return vectors.stream()
+                .map(vector -> new QueryResult(vector, euclidean
+                        ? calculateEuclideanDistance(queryVector, vector.getData())
+                        : calculateCosineDistance(queryVector, vector.getData())))
+                .sorted(Comparator.comparingDouble(QueryResult::getDistance).thenComparing(QueryResult::key))
+                .limit(topK)
+                .collect(Collectors.toList());
+    }
+
+    private static List<QueryResult> fullTextRanking(VectorIndex index, List<QueryText> queryTexts,
+                                                     Map<String, TextSearchConfiguration> searched,
+                                                     List<VectorData> matching, int topK) {
+        Map<String, List<Bm25Score>> scores = new HashMap<>();
+        for (QueryText queryText : queryTexts) {
+            S3VectorsTextSearch.bm25Scores(index.getVectors().values(), searched.get(queryText.metadataKey()),
+                            queryText.text())
+                    .forEach((key, score) -> scores.computeIfAbsent(key, unused -> new ArrayList<>())
+                            .add(new Bm25Score(queryText.metadataKey(), score)));
+        }
+        return matching.stream()
+                .filter(vector -> scores.containsKey(vector.getKey()))
+                .map(vector -> new QueryResult(vector, null, List.copyOf(scores.get(vector.getKey())), null))
+                .sorted(Comparator.comparingDouble(QueryResult::fullTextScore).reversed()
+                        .thenComparing(QueryResult::key))
+                .limit(topK)
+                .collect(Collectors.toList());
+    }
+
+    /** The {@code topK} of two rankings' Reciprocal Rank Fusion, each vector with what the rankings it is in found. */
+    private static List<QueryResult> fuse(List<QueryResult> vectorRanking, List<QueryResult> textRanking,
+                                          int topK) {
+        Map<String, Double> fused = new HashMap<>();
+        Map<String, QueryResult> near = new HashMap<>();
+        Map<String, QueryResult> matched = new HashMap<>();
+        for (int place = 0; place < vectorRanking.size(); place++) {
+            QueryResult result = vectorRanking.get(place);
+            near.put(result.key(), result);
+            fused.merge(result.key(), S3VectorsTextSearch.reciprocalRank(place + 1), Double::sum);
+        }
+        for (int place = 0; place < textRanking.size(); place++) {
+            QueryResult result = textRanking.get(place);
+            matched.put(result.key(), result);
+            fused.merge(result.key(), S3VectorsTextSearch.reciprocalRank(place + 1), Double::sum);
+        }
+        return fused.entrySet().stream()
+                .map(score -> {
+                    QueryResult byVector = near.get(score.getKey());
+                    QueryResult byText = matched.get(score.getKey());
+                    return new QueryResult((byVector != null ? byVector : byText).getVector(),
+                            byVector != null ? byVector.getDistance() : null,
+                            byText != null ? byText.getBm25Scores() : List.of(), score.getValue());
+                })
+                .sorted(Comparator.comparingDouble(QueryResult::getFusedScore).reversed()
+                        .thenComparing(QueryResult::key))
+                .limit(topK)
+                .collect(Collectors.toList());
     }
 
     private static void validateFilterKeys(Object filter, List<String> nonFilterableKeys) {
@@ -985,16 +1181,45 @@ public class S3VectorsService implements StoredResourceArns {
         return Math.sqrt(sum);
     }
 
+    /** A full-text query of one searchable metadata key. */
+    public record QueryText(String metadataKey, String text) {}
+
+    /** The BM25 score a vector has for the query of one searchable metadata key. */
+    public record Bm25Score(String metadataKey, double score) {}
+
+    /**
+     * A vector a query found. Its distance from the query vector is null when the vector search did not find it,
+     * its BM25 scores are empty when the full-text search did not, and its fused score is null but for a hybrid
+     * query.
+     */
     public static class QueryResult {
         private final VectorData vector;
-        private final double distance;
+        private final Double distance;
+        private final List<Bm25Score> bm25Scores;
+        private final Double fusedScore;
 
         public QueryResult(VectorData vector, double distance) {
+            this(vector, distance, List.of(), null);
+        }
+
+        QueryResult(VectorData vector, Double distance, List<Bm25Score> bm25Scores, Double fusedScore) {
             this.vector = vector;
             this.distance = distance;
+            this.bm25Scores = bm25Scores;
+            this.fusedScore = fusedScore;
         }
 
         public VectorData getVector() { return vector; }
-        public double getDistance() { return distance; }
+        public Double getDistance() { return distance; }
+        public List<Bm25Score> getBm25Scores() { return bm25Scores; }
+        public Double getFusedScore() { return fusedScore; }
+
+        private String key() {
+            return vector.getKey();
+        }
+
+        private double fullTextScore() {
+            return bm25Scores.stream().mapToDouble(Bm25Score::score).sum();
+        }
     }
 }

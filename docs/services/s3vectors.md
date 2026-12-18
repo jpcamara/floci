@@ -4,7 +4,7 @@
 **Endpoint:** `POST /{OperationName}` (e.g. `POST /CreateVectorBucket`); tagging uses `GET`, `POST`, and `DELETE /tags/{resourceArn}`
 
 Floci emulates the S3 Vectors API: vector buckets, vector indexes, and vector
-storage with similarity queries. All operations use the AWS REST JSON wire
+storage with similarity, full-text, and hybrid queries. All operations use the AWS REST JSON wire
 shape, so the AWS SDK and CLI `s3vectors` clients work without modification.
 
 ## Supported Operations
@@ -12,7 +12,7 @@ shape, so the AWS SDK and CLI `s3vectors` clients work without modification.
 | Category | Operations |
 |---|---|
 | **Vector buckets** | CreateVectorBucket, GetVectorBucket, ListVectorBuckets, DeleteVectorBucket, PutVectorBucketDefaultIndexMode, PutVectorBucketPolicy, GetVectorBucketPolicy, DeleteVectorBucketPolicy |
-| **Indexes** | CreateIndex, GetIndex, ListIndexes, DeleteIndex, UpdateIndexMode |
+| **Indexes** | CreateIndex, GetIndex, ListIndexes, DeleteIndex, UpdateIndexMode, UpdateMetadataConfiguration |
 | **Vectors** | PutVectors, GetVectors, ListVectors, DeleteVectors, QueryVectors |
 | **Tags** | TagResource, UntagResource, ListTagsForResource |
 
@@ -95,12 +95,108 @@ vectors for a filter both accept. The metadata size limits that differ between t
 are not enforced, and an index that has stored more than 2 KB of filterable metadata for a
 vector can still be set back to `CLASSIC`.
 
+## Full-text and hybrid search
+
+An `ENHANCED` index can make up to 10 metadata keys full-text searchable. Name them in
+`metadataConfiguration.textSearchConfigurations` when you create the index, or add and
+delete them later with `UpdateMetadataConfiguration`. `QueryVectors` then takes
+`queryTexts` for a full-text search, or `queryTexts` with `queryVector` for a hybrid
+search.
+
+```bash
+aws s3vectors create-index --vector-bucket-name my-vectors --index-name documents \
+  --data-type float32 --dimension 4 --distance-metric cosine \
+  --metadata-configuration '{"textSearchConfigurations":[{"metadataKey":"title"},{"metadataKey":"body","language":"en"}]}' \
+  --endpoint-url http://localhost:4566
+
+aws s3vectors put-vectors --vector-bucket-name my-vectors --index-name documents \
+  --vectors '[{"key":"guide","data":{"float32":[0.1,0.2,0.3,0.4]},"metadata":{"title":"Pump guide","body":"Replace the leaking pump seals"}}]' \
+  --endpoint-url http://localhost:4566
+
+aws s3vectors query-vectors --vector-bucket-name my-vectors --index-name documents \
+  --query-texts '[{"metadataKey":"body","text":"leaking pumps"}]' --top-k 5 --return-scores \
+  --endpoint-url http://localhost:4566
+
+aws s3vectors query-vectors --vector-bucket-name my-vectors --index-name documents \
+  --query-vector '{"float32":[0.1,0.2,0.3,0.4]}' \
+  --query-texts '[{"metadataKey":"body","text":"leaking pumps"}]' --top-k 5 \
+  --return-scores --return-distance \
+  --endpoint-url http://localhost:4566
+
+aws s3vectors update-metadata-configuration --vector-bucket-name my-vectors --index-name documents \
+  --add '{"textSearchConfigurations":[{"metadataKey":"summary"}]}' \
+  --endpoint-url http://localhost:4566
+```
+
+### Text search configurations
+
+A configuration names a metadata key and, optionally, the `language` of its analyzer.
+`GetIndex` returns each with its `status`. Floci searches the stored text when a query
+runs, so a configuration is `ACTIVE` as soon as it is made, with the vectors the index
+already holds: there is no `BUILDING` period and no `ConflictException` for an update
+made during one. A `status` given in a request is checked against the model and ignored.
+
+A key may also be a non-filterable metadata key. A text search configuration cannot be
+changed once made, so adding a key that has one is refused with a `ConflictException`.
+A request for `UpdateMetadataConfiguration` gives `add` or `delete`, not both, and a key
+to delete must have a configuration. Text search configurations need an `ENHANCED` index:
+they are refused on a `CLASSIC` one, and an index that has any cannot be set to `CLASSIC`
+until they are deleted. The API reference states the rules; the error codes for a key
+that already has a configuration or has none to delete, and the wording of these
+refusals, are Floci's, the references giving none.
+
+### Analyzers
+
+Text is split into terms when a query runs, with the analyzer of the key's configuration,
+for the stored text and the query text alike. A string value and each string of a list
+are searched; a value of another type is stored and returned but not searched.
+
+- Without a `language`, the standard analyzer splits text at Unicode word boundaries,
+  drops punctuation and lowercases, so `Fox` matches `fox`. A word keeps an apostrophe or
+  a full stop between two letters or two digits (`don't`, `example.com`, `3.14`), and each
+  ideograph or hiragana letter is a term of its own.
+- `en` also drops a possessive `'s` and common stop words such as `the` and `of`, and
+  stems with the Porter algorithm, so `running` matches `run`.
+- `fr`, `es`, `pt`, `it`, `de`, `nl`, `zh`, `ja` and `ko` are accepted, stored and
+  returned, and analyzed as the standard analyzer does: Floci has no stemmer, stop word
+  list or word segmenter for them.
+
+A term longer than 255 bytes is left out of the search. AWS does not publish its
+analyzers' stop words or stemmers, so a term may match here and not on AWS, or the reverse.
+
+### Ranking and scores
+
+| Query | Ranked by | `distance` | `scores` with `returnScores` |
+|---|---|---|---|
+| `queryVector` | Distance, nearest first | With `returnDistance` | None |
+| `queryTexts` | BM25 score, highest first | None | `bm25Scores` |
+| Both | Reciprocal Rank Fusion score, highest first | With `returnDistance`, for a vector the vector search ranked | `fused`, and `vectorDistance` and `bm25Scores` for a vector the matching search ranked |
+
+A full-text search returns the vectors that hold at least one term of the query under a
+searched key, ranked by BM25, and `bm25Scores` has one entry for each searched key the
+vector matched. With several `queryTexts`, each for a different key, a vector's scores
+are added up. A hybrid search ranks the top `topK` of the vector search and the top `topK`
+of the full-text search, then returns the top `topK` of their fusion, so a vector that
+only one search ranked carries only that search's scores. The metadata filter applies to
+both searches before either ranks, and vectors that rank alike come in key order.
+
+AWS does not publish its BM25 parameters or its fusion constant. Floci uses k1 = 1.2 and
+b = 0.75, with term statistics over all the vectors of the index that hold text under the
+key, and a rank constant of 60, so a vector at rank `r` of a search adds `1 / (60 + r)`.
+Scores are for comparing the results of one query: expect the same kind of ranking as on
+AWS, not the same numbers, and tune relevance against AWS.
+
+A request needs `queryVector`, `queryTexts`, or both. `queryTexts` needs an `ENHANCED`
+index, whatever `queryMode` says, each of its keys needs a text search configuration, and
+a key can be named once. These are refused with a `ValidationException` whose wording is
+Floci's. `nextToken` is not supported: a query returns its `topK` results in one page.
+
 ## Resource configuration
 
 Vector buckets and indexes retain their creation times, encryption settings, and
 creation-time tags. Get and list responses include creation times. `GetIndex`
 returns encryption settings and includes metadata configuration only when
-non-filterable keys are configured. Indexes inherit their bucket's encryption
+non-filterable keys or text search configurations are configured. Indexes inherit their bucket's encryption
 settings unless overridden. These fields use the existing S3 Vectors storage backend.
 
 On first read, older stored resources with missing encryption settings receive the
