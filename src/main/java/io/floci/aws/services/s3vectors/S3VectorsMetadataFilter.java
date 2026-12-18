@@ -9,6 +9,8 @@ import java.util.Map;
 
 final class S3VectorsMetadataFilter {
 
+    /** The filter constraints an {@code ENHANCED} query takes, each value its filter evaluates counting as one. */
+    private static final int MAX_ENHANCED_CONSTRAINTS = 100;
     private static final S3VectorsMetadataFilter MATCH_ALL = new S3VectorsMetadataFilter(metadata -> true);
 
     private final FilterNode root;
@@ -17,18 +19,28 @@ final class S3VectorsMetadataFilter {
         this.root = root;
     }
 
-    static S3VectorsMetadataFilter compile(Object filter) {
+    /**
+     * Compiles a QueryVectors {@code filter}. An {@code enhanced} query, one of an {@code ENHANCED} index or with
+     * {@code queryMode} {@code ENHANCED}, takes {@code $startsWith} and at most 100 filter constraints (the user
+     * guide's "Metadata filtering"). It gives no message for either refusal, so the wording is Floci's.
+     */
+    static S3VectorsMetadataFilter compile(Object filter, boolean enhanced) {
         if (filter == null) {
             return MATCH_ALL;
         }
-        return new S3VectorsMetadataFilter(compileFilter(filter));
+        FilterNode root = compileFilter(filter, enhanced);
+        if (enhanced && countConstraints(filter) > MAX_ENHANCED_CONSTRAINTS) {
+            throw validation("A metadata filter must not use more than " + MAX_ENHANCED_CONSTRAINTS
+                    + " filter constraints.");
+        }
+        return new S3VectorsMetadataFilter(root);
     }
 
     boolean matches(Map<String, Object> metadata) {
         return root.matches(metadata != null ? metadata : Map.of());
     }
 
-    private static FilterNode compileFilter(Object filter) {
+    private static FilterNode compileFilter(Object filter, boolean enhanced) {
         if (!(filter instanceof Map<?, ?> clauses) || clauses.isEmpty()) {
             throw validation("A metadata filter must be a non-empty object.");
         }
@@ -40,28 +52,28 @@ final class S3VectorsMetadataFilter {
             }
             Operator operator = Operator.fromWireValue(key);
             if (operator == Operator.AND || operator == Operator.OR) {
-                nodes.add(compileLogical(operator, clause.getValue()));
+                nodes.add(compileLogical(operator, clause.getValue(), enhanced));
             } else if (key.startsWith("$")) {
                 throw validation("Unsupported metadata filter operator: " + key);
             } else {
-                nodes.add(compileField(key, clause.getValue()));
+                nodes.add(compileField(key, clause.getValue(), enhanced));
             }
         }
         return all(nodes);
     }
 
-    private static FilterNode compileLogical(Operator operator, Object operand) {
+    private static FilterNode compileLogical(Operator operator, Object operand, boolean enhanced) {
         if (!(operand instanceof List<?> filters) || filters.isEmpty()) {
             throw validation(operator.wireValue + " requires a non-empty array of filters.");
         }
         List<FilterNode> nodes = new ArrayList<>();
         for (Object filter : filters) {
-            nodes.add(compileFilter(filter));
+            nodes.add(compileFilter(filter, enhanced));
         }
         return operator == Operator.AND ? all(nodes) : any(nodes);
     }
 
-    private static FilterNode compileField(String field, Object predicate) {
+    private static FilterNode compileField(String field, Object predicate, boolean enhanced) {
         if (!(predicate instanceof Map<?, ?> operators)) {
             return comparison(field, Operator.EQ, compileValueMatcher(predicate, Operator.EQ));
         }
@@ -78,12 +90,13 @@ final class S3VectorsMetadataFilter {
             if (operator == null) {
                 throw validation("Unsupported metadata filter operator: " + wireValue);
             }
-            nodes.add(compileOperator(field, operator, entry.getValue()));
+            nodes.add(compileOperator(field, operator, entry.getValue(), enhanced));
         }
         return all(nodes);
     }
 
-    private static FilterNode compileOperator(String field, Operator operator, Object operand) {
+    private static FilterNode compileOperator(String field, Operator operator, Object operand,
+                                              boolean enhanced) {
         return switch (operator) {
             case EQ, NE -> comparison(field, operator, compileValueMatcher(operand, operator));
             case GT, GTE, LT, LTE -> {
@@ -92,6 +105,16 @@ final class S3VectorsMetadataFilter {
                 }
                 BigDecimal expected = decimal(number, operator.wireValue + " operand");
                 yield orderedComparison(field, operator, expected);
+            }
+            case STARTS_WITH -> {
+                if (!enhanced) {
+                    throw validation("$startsWith requires an ENHANCED index or queryMode ENHANCED.");
+                }
+                if (!(operand instanceof String prefix)) {
+                    throw validation("$startsWith requires a string operand.");
+                }
+                yield comparison(field, Operator.EQ,
+                        actual -> actual instanceof String text && text.startsWith(prefix));
             }
             case IN, NIN -> compileMembership(field, operator, operand);
             case EXISTS -> {
@@ -117,7 +140,7 @@ final class S3VectorsMetadataFilter {
             case GTE -> metadata -> compareNumber(metadata, field, expected, comparison -> comparison >= 0);
             case LT -> metadata -> compareNumber(metadata, field, expected, comparison -> comparison < 0);
             case LTE -> metadata -> compareNumber(metadata, field, expected, comparison -> comparison <= 0);
-            case EQ, NE, IN, NIN, EXISTS, AND, OR ->
+            case EQ, NE, STARTS_WITH, IN, NIN, EXISTS, AND, OR ->
                     throw new IllegalArgumentException("Not an ordered comparison: " + operator.wireValue);
         };
     }
@@ -184,6 +207,26 @@ final class S3VectorsMetadataFilter {
         return actual -> actual != null && actual.getClass() == value.getClass() && actual.equals(value);
     }
 
+    /** The values {@code filter}, already compiled, evaluates: one for each operand, each of a list's counting. */
+    private static int countConstraints(Object filter) {
+        int constraints = 0;
+        for (Map.Entry<?, ?> clause : ((Map<?, ?>) filter).entrySet()) {
+            Operator operator = Operator.fromWireValue((String) clause.getKey());
+            if (operator == Operator.AND || operator == Operator.OR) {
+                for (Object child : (List<?>) clause.getValue()) {
+                    constraints += countConstraints(child);
+                }
+            } else if (clause.getValue() instanceof Map<?, ?> operators) {
+                for (Object operand : operators.values()) {
+                    constraints += operand instanceof List<?> values ? values.size() : 1;
+                }
+            } else {
+                constraints++;
+            }
+        }
+        return constraints;
+    }
+
     private static FilterNode all(List<FilterNode> nodes) {
         return metadata -> {
             for (FilterNode node : nodes) {
@@ -240,6 +283,7 @@ final class S3VectorsMetadataFilter {
         GTE("$gte"),
         LT("$lt"),
         LTE("$lte"),
+        STARTS_WITH("$startsWith"),
         IN("$in"),
         NIN("$nin"),
         EXISTS("$exists"),

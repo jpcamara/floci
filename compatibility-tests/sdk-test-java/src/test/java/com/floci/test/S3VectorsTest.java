@@ -262,4 +262,85 @@ class S3VectorsTest {
                         .build()
         )).isInstanceOf(ValidationException.class);
     }
+
+    @Test
+    @Order(15)
+    void newVectorBucketsAndIndexesAreEnhanced() {
+        VectorBucket bucket = client.getVectorBucket(
+                GetVectorBucketRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .build()
+        ).vectorBucket();
+        assertThat(bucket.defaultIndexMode()).isEqualTo(IndexMode.ENHANCED);
+
+        Index index = client.getIndex(
+                GetIndexRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .indexName(indexName)
+                        .build()
+        ).index();
+        assertThat(index.indexMode()).isEqualTo(IndexMode.ENHANCED);
+    }
+
+    @Test
+    @Order(16)
+    void updateIndexModeAndDefaultIndexMode() {
+        client.updateIndexMode(
+                UpdateIndexModeRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .indexName(indexName)
+                        .indexMode(IndexMode.ENHANCED)
+                        .build()
+        );
+        client.putVectorBucketDefaultIndexMode(
+                PutVectorBucketDefaultIndexModeRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .defaultIndexMode(IndexMode.ENHANCED)
+                        .build()
+        );
+
+        // CLASSIC is only for an index of a vector bucket created before September 30, 2026.
+        assertThatThrownBy(() -> client.updateIndexMode(
+                UpdateIndexModeRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .indexName(indexName)
+                        .indexMode(IndexMode.CLASSIC)
+                        .build()
+        )).isInstanceOf(ValidationException.class);
+        assertThat(client.getIndex(
+                GetIndexRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .indexName(indexName)
+                        .build()
+        ).index().indexMode()).isEqualTo(IndexMode.ENHANCED);
+    }
+
+    @Test
+    @Order(17)
+    void queryVectorsWithStartsWithFilter() {
+        QueryVectorsResponse response = client.queryVectors(
+                QueryVectorsRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .indexName(indexName)
+                        .queryVector(VectorData.builder().float32(1.0f, 0.0f, 0.0f).build())
+                        .topK(5)
+                        .queryMode(IndexMode.ENHANCED)
+                        .filter(Document.fromMap(Map.of("label",
+                                Document.fromMap(Map.of("$startsWith", Document.fromString("sec"))))))
+                        .build()
+        );
+
+        assertThat(response.vectors()).singleElement()
+                .satisfies(result -> assertThat(result.key()).isEqualTo("v2"));
+
+        assertThatThrownBy(() -> client.queryVectors(
+                QueryVectorsRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .indexName(indexName)
+                        .queryVector(VectorData.builder().float32(1.0f, 0.0f, 0.0f).build())
+                        .topK(5)
+                        .queryMode(IndexMode.CLASSIC)
+                        .build()
+        )).isInstanceOf(ValidationException.class);
+    }
 }

@@ -16,6 +16,7 @@ import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3vectors.S3VectorsClient;
 import software.amazon.awssdk.services.s3vectors.model.Index;
+import software.amazon.awssdk.services.s3vectors.model.IndexMode;
 import software.amazon.awssdk.services.s3vectors.model.NotFoundException;
 import software.amazon.awssdk.services.s3vectors.model.PutInputVector;
 import software.amazon.awssdk.services.s3vectors.model.QueryVectorsResponse;
@@ -277,6 +278,63 @@ class S3VectorsSdkIntegrationTest {
                         () -> vectors.getVectorBucketPolicy(request -> request.vectorBucketName(name)));
                 assertEquals(404, deletedMissing.statusCode());
             } finally {
+                vectors.deleteVectorBucket(request -> request.vectorBucketName(name));
+            }
+        }
+    }
+
+    @Test
+    void indexModesAreSetAndReadThroughTheSdk() {
+        String name = "mode-vectors-" + UUID.randomUUID().toString().substring(0, 8);
+        try (S3VectorsClient vectors = vectors("us-east-1")) {
+            String bucketArn = vectors.createVectorBucket(request -> request.vectorBucketName(name)).vectorBucketArn();
+            try {
+                assertEquals(IndexMode.ENHANCED, vectors.getVectorBucket(request -> request.vectorBucketName(name))
+                        .vectorBucket().defaultIndexMode());
+                String indexArn = vectors.createIndex(request -> request.vectorBucketName(name).indexName("index")
+                        .dataType("float32").dimension(2).distanceMetric("cosine")).indexArn();
+                assertEquals(IndexMode.ENHANCED, vectors.getIndex(request -> request.indexArn(indexArn))
+                        .index().indexMode());
+
+                vectors.updateIndexMode(request -> request.indexArn(indexArn).indexMode(IndexMode.ENHANCED));
+                vectors.putVectorBucketDefaultIndexMode(request -> request.vectorBucketArn(bucketArn)
+                        .defaultIndexMode(IndexMode.ENHANCED));
+                for (ValidationException refused : List.of(
+                        assertThrows(ValidationException.class, () -> vectors.updateIndexMode(request -> request
+                                .vectorBucketName(name).indexName("index").indexMode(IndexMode.CLASSIC))),
+                        assertThrows(ValidationException.class, () -> vectors.putVectorBucketDefaultIndexMode(
+                                request -> request.vectorBucketName(name).defaultIndexMode(IndexMode.CLASSIC))),
+                        assertThrows(ValidationException.class, () -> vectors.updateIndexMode(request -> request
+                                .vectorBucketName(name).indexName("index").indexMode("FAST"))))) {
+                    assertEquals(400, refused.statusCode());
+                }
+                assertEquals(IndexMode.ENHANCED, vectors.getIndex(request -> request.indexArn(indexArn))
+                        .index().indexMode());
+
+                vectors.putVectors(request -> request.indexArn(indexArn)
+                        .vectors(PutInputVector.builder().key("guide")
+                                        .data(VectorData.builder().float32(1.0f, 0.0f).build())
+                                        .metadata(Document.fromMap(Map.of("title",
+                                                Document.fromString("Maintenance guide")))).build(),
+                                PutInputVector.builder().key("notes")
+                                        .data(VectorData.builder().float32(0.0f, 1.0f).build())
+                                        .metadata(Document.fromMap(Map.of("title",
+                                                Document.fromString("Release notes")))).build()));
+                Document startsWith = Document.fromMap(Map.of("title",
+                        Document.fromMap(Map.of("$startsWith", Document.fromString("Release")))));
+                QueryVectorsResponse result = vectors.queryVectors(request -> request.indexArn(indexArn).topK(2)
+                        .queryVector(VectorData.builder().float32(1.0f, 0.0f).build())
+                        .queryMode(IndexMode.ENHANCED).filter(startsWith));
+                assertEquals(List.of("notes"), result.vectors().stream().map(item -> item.key()).toList());
+                ValidationException classicQuery = assertThrows(ValidationException.class,
+                        () -> vectors.queryVectors(request -> request.indexArn(indexArn).topK(2)
+                                .queryVector(VectorData.builder().float32(1.0f, 0.0f).build())
+                                .queryMode(IndexMode.CLASSIC)));
+                assertEquals(400, classicQuery.statusCode());
+            } finally {
+                for (VectorIndex index : service.listIndexes(name, "us-east-1")) {
+                    vectors.deleteIndex(request -> request.vectorBucketName(name).indexName(index.getIndexName()));
+                }
                 vectors.deleteVectorBucket(request -> request.vectorBucketName(name));
             }
         }

@@ -61,6 +61,36 @@ class S3VectorsPersistenceTest {
         }
     }
 
+    /** The day a vector bucket was created, not the day of a later request, decides whether CLASSIC is taken. */
+    @ParameterizedTest
+    @ValueSource(strings = {"persistent", "hybrid", "wal"})
+    void indexModeChangesSurviveStorageReload(String mode, @TempDir Path directory) {
+        Path snapshot = directory.resolve("s3vectors.json");
+        StorageBackend<String, VectorBucket> first = open(mode, snapshot);
+        try {
+            S3VectorsService service = service(first, Clock.fixed(KNOWN_TIME, ZoneOffset.UTC));
+            service.createVectorBucket("bucket", null, REGION);
+            service.createIndex("bucket", "classic", 2, "float32", "euclidean", List.of(), REGION);
+            service.createIndex("bucket", "updated", 2, "float32", "euclidean", List.of(), REGION);
+            service.updateIndexMode("bucket", "updated", "ENHANCED", REGION);
+            service.putVectorBucketDefaultIndexMode("bucket", "ENHANCED", REGION);
+        } finally {
+            StorageTestBackends.close(first);
+        }
+        StorageBackend<String, VectorBucket> second = open(mode, snapshot);
+        try {
+            S3VectorsService restarted = service(second,
+                    Clock.fixed(S3VectorsService.ENHANCED_BY_DEFAULT_SINCE.plusSeconds(86_400), ZoneOffset.UTC));
+            assertEquals("ENHANCED", restarted.getVectorBucket("bucket", REGION).getDefaultIndexMode());
+            assertEquals("CLASSIC", restarted.getIndex("bucket", "classic", REGION).getIndexMode());
+            assertEquals("ENHANCED", restarted.getIndex("bucket", "updated", REGION).getIndexMode());
+            restarted.updateIndexMode("bucket", "updated", "CLASSIC", REGION);
+            assertEquals("CLASSIC", restarted.getIndex("bucket", "updated", REGION).getIndexMode());
+        } finally {
+            StorageTestBackends.close(second);
+        }
+    }
+
     @ParameterizedTest
     @CsvSource({"persistent,false", "persistent,true", "hybrid,false", "hybrid,true", "wal,false", "wal,true"})
     void legacyMetadataIsSavedOnceAndSurvivesReload(String mode, boolean listFirst, @TempDir Path directory)
@@ -95,6 +125,9 @@ class S3VectorsPersistenceTest {
             assertEquals(MIGRATION_TIME, index.getCreationTime());
             assertEquals(DEFAULT_ENCRYPTION, bucket.getEncryptionConfiguration());
             assertEquals(DEFAULT_ENCRYPTION, index.getEncryptionConfiguration());
+            assertEquals("CLASSIC", bucket.getDefaultIndexMode());
+            assertEquals("CLASSIC", index.getIndexMode());
+            assertEquals("CLASSIC", bucket.getIndexes().get("configured").getIndexMode());
             assertEquals(KNOWN_TIME, bucket.getIndexes().get("configured").getCreationTime());
             assertEquals(Map.of("sseType", "aws:kms", "kmsKeyArn", "key"),
                     bucket.getIndexes().get("configured").getEncryptionConfiguration());
@@ -106,6 +139,7 @@ class S3VectorsPersistenceTest {
             VectorIndex created = service.createIndex("legacy", "new", 1, "float32", "cosine", List.of(), REGION);
             assertEquals(DEFAULT_ENCRYPTION, created.getEncryptionConfiguration());
             assertEquals(MIGRATION_TIME, created.getCreationTime());
+            assertEquals("CLASSIC", created.getIndexMode());
         } finally {
             StorageTestBackends.close(first);
         }
@@ -116,6 +150,8 @@ class S3VectorsPersistenceTest {
             assertEquals(MIGRATION_TIME, stored.getCreationTime());
             assertEquals(MIGRATION_TIME, stored.getIndexes().get("old").getCreationTime());
             assertEquals(DEFAULT_ENCRYPTION, stored.getEncryptionConfiguration());
+            assertEquals("CLASSIC", stored.getDefaultIndexMode());
+            assertEquals("CLASSIC", stored.getIndexes().get("old").getIndexMode());
             S3VectorsService restarted = service(second, Clock.fixed(MIGRATION_TIME.plusSeconds(86_400), ZoneOffset.UTC));
             assertEquals(MIGRATION_TIME, restarted.getVectorBucket("legacy", REGION).getCreationTime());
             assertEquals(MIGRATION_TIME, restarted.listVectorBuckets(REGION).getFirst().getCreationTime());

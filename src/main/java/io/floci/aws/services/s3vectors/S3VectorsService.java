@@ -58,6 +58,16 @@ public class S3VectorsService implements StoredResourceArns {
     private static final Pattern TAG_CHARACTERS = Pattern.compile("[\\p{L}\\p{Z}\\p{N}_.:/=+\\-@]*");
     private static final ObjectReader STRICT_JSON_READER =
             JacksonConfig.jsonMapper().reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+    /** The index mode that evaluates a metadata filter together with the vector search. */
+    static final String CLASSIC = "CLASSIC";
+    /** The index mode that applies a metadata filter before the vector search. */
+    static final String ENHANCED = "ENHANCED";
+    /**
+     * The day from which a new vector bucket makes {@code ENHANCED} indexes. A bucket created before it makes
+     * {@code CLASSIC} ones by default, and only its indexes can be set to {@code CLASSIC} (the API reference's
+     * UpdateIndexMode). The references name the day and no time, so it starts at midnight UTC here.
+     */
+    static final Instant ENHANCED_BY_DEFAULT_SINCE = Instant.parse("2026-09-30T00:00:00Z");
     /** What a vector bucket's ARN resource starts with, its name following. */
     private static final String BUCKET_RESOURCE = "bucket/";
     /** What follows a bucket's ARN in the ARN of one of its indexes, the index's name following. */
@@ -118,6 +128,7 @@ public class S3VectorsService implements StoredResourceArns {
             VectorBucket bucket = new VectorBucket(bucketName, arn,
                     encryptionConfiguration != null ? encryptionConfiguration : Map.of("sseType", "AES256"));
             bucket.setCreationTime(clock.instant());
+            bucket.setDefaultIndexMode(initialIndexMode(bucket));
             bucket.setTags(new ConcurrentHashMap<>(tags));
             store.put(key, bucket);
             LOG.infov("Created Vector Bucket: {0} in region {1}", bucketName, region);
@@ -161,7 +172,16 @@ public class S3VectorsService implements StoredResourceArns {
             bucket.setEncryptionConfiguration(Map.of("sseType", "AES256"));
             changed = true;
         }
+        String legacyIndexMode = initialIndexMode(bucket);
+        if (bucket.getDefaultIndexMode() == null) {
+            bucket.setDefaultIndexMode(legacyIndexMode);
+            changed = true;
+        }
         for (VectorIndex index : bucket.getIndexes().values()) {
+            if (index.getIndexMode() == null) {
+                index.setIndexMode(legacyIndexMode);
+                changed = true;
+            }
             if (index.getCreationTime() == null) {
                 index.setCreationTime(migrationTime);
                 changed = true;
@@ -172,6 +192,39 @@ public class S3VectorsService implements StoredResourceArns {
             }
         }
         return changed;
+    }
+
+    /** The index mode a vector bucket created when {@code bucket} was starts with as its default. */
+    private static String initialIndexMode(VectorBucket bucket) {
+        return allowsClassic(bucket) ? CLASSIC : ENHANCED;
+    }
+
+    /** Whether {@code bucket} was created before S3 Vectors made new vector buckets {@code ENHANCED} only. */
+    private static boolean allowsClassic(VectorBucket bucket) {
+        return bucket.getCreationTime().isBefore(ENHANCED_BY_DEFAULT_SINCE);
+    }
+
+    /**
+     * Sets the index mode the indexes later created in a vector bucket take, its existing indexes keeping theirs.
+     * {@code CLASSIC} is refused for a bucket created on or after {@link #ENHANCED_BY_DEFAULT_SINCE}: the user
+     * guide's "Vector indexes" says the indexes in such a bucket "cannot use CLASSIC", which a {@code CLASSIC}
+     * default would give them. The references give no message, so the wording is Floci's.
+     */
+    public void putVectorBucketDefaultIndexMode(String bucketName, String defaultIndexMode, String region) {
+        synchronized (lockFor(bucketName, region)) {
+            VectorBucket bucket = getVectorBucket(bucketName, region);
+            requireClassicAllowed(bucket, defaultIndexMode);
+            bucket.setDefaultIndexMode(defaultIndexMode);
+            store.put(buildStorageKey(region, bucketName), bucket);
+            LOG.infov("Set default index mode {0} on Vector Bucket: {1}", defaultIndexMode, bucketName);
+        }
+    }
+
+    private static void requireClassicAllowed(VectorBucket bucket, String indexMode) {
+        if (CLASSIC.equals(indexMode) && !allowsClassic(bucket)) {
+            throw new AwsException("ValidationException",
+                    "CLASSIC index mode is only supported for vector buckets created before September 30, 2026", 400);
+        }
     }
 
     public void deleteVectorBucket(String bucketName, String region) {
@@ -434,6 +487,7 @@ public class S3VectorsService implements StoredResourceArns {
             String arn = buildIndexArn(region, bucketName, indexName);
             VectorIndex index = new VectorIndex(indexName, arn, bucketName, dimension, dataType, distanceMetric);
             index.setCreationTime(clock.instant());
+            index.setIndexMode(bucket.getDefaultIndexMode());
             index.setNonFilterableMetadataKeys(List.copyOf(nonFilterableMetadataKeys));
             index.setEncryptionConfiguration(encryptionConfiguration != null
                     ? encryptionConfiguration : bucket.getEncryptionConfiguration());
@@ -473,6 +527,22 @@ public class S3VectorsService implements StoredResourceArns {
             bucket.getIndexes().remove(indexName);
             store.put(buildStorageKey(region, bucketName), bucket);
             LOG.infov("Deleted Index: {0}", indexName);
+        }
+    }
+
+    /**
+     * Sets an index's mode, in place: {@code ENHANCED} for any index, {@code CLASSIC} only for an index of a vector
+     * bucket created before {@link #ENHANCED_BY_DEFAULT_SINCE}. The bucket's default and its other indexes keep
+     * their modes. The references give no message for the refusal, so the wording is Floci's.
+     */
+    public void updateIndexMode(String bucketName, String indexName, String indexMode, String region) {
+        synchronized (lockFor(bucketName, region)) {
+            VectorBucket bucket = getVectorBucket(bucketName, region);
+            VectorIndex index = getIndex(bucket, indexName);
+            requireClassicAllowed(bucket, indexMode);
+            index.setIndexMode(indexMode);
+            store.put(buildStorageKey(region, bucketName), bucket);
+            LOG.infov("Set index mode {0} on Index: {1}", indexMode, indexName);
         }
     }
 
@@ -817,13 +887,30 @@ public class S3VectorsService implements StoredResourceArns {
 
     public List<QueryResult> queryVectors(String bucketName, String indexName, List<Float> queryVector,
                                           Object filter, int topK, String region) {
+        return queryVectors(bucketName, indexName, queryVector, filter, null, topK, region);
+    }
+
+    /**
+     * The {@code topK} vectors of an index nearest to {@code queryVector} among those {@code filter} matches. The
+     * filter is read as {@code queryMode} reads it, the index's own mode when the request names none: an
+     * {@code ENHANCED} query takes {@code $startsWith} and at most 100 filter constraints, on a {@code CLASSIC}
+     * index too. A {@code CLASSIC} query of an {@code ENHANCED} index is refused, as the API reference says of
+     * {@code queryMode}; it gives no message, so the wording is Floci's.
+     */
+    public List<QueryResult> queryVectors(String bucketName, String indexName, List<Float> queryVector,
+                                          Object filter, String queryMode, int topK, String region) {
         VectorIndex index = getIndex(bucketName, indexName, region);
+        if (CLASSIC.equals(queryMode) && ENHANCED.equals(index.getIndexMode())) {
+            throw new AwsException("ValidationException",
+                    "queryMode CLASSIC is not supported for an index in ENHANCED mode", 400);
+        }
         if (queryVector.size() != index.getDimension()) {
             throw new AwsException("ValidationException",
                     "Query vector dimension " + queryVector.size() + " does not match index dimension " + index.getDimension(), 400);
         }
 
-        S3VectorsMetadataFilter metadataFilter = S3VectorsMetadataFilter.compile(filter);
+        boolean enhanced = ENHANCED.equals(queryMode != null ? queryMode : index.getIndexMode());
+        S3VectorsMetadataFilter metadataFilter = S3VectorsMetadataFilter.compile(filter, enhanced);
         validateFilterKeys(filter, index.getNonFilterableMetadataKeys());
         String metric = index.getDistanceMetric() != null ? index.getDistanceMetric().toLowerCase() : "cosine";
         List<QueryResult> results = new ArrayList<>();

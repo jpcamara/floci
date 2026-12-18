@@ -13,6 +13,7 @@ import io.floci.core.storage.InMemoryStorage;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.ObjectMapper;
@@ -262,6 +263,8 @@ class S3VectorsServiceTest {
         assertEquals(index.getCreationTime(), restoredIndex.getCreationTime());
         assertEquals(encryption, restoredIndex.getEncryptionConfiguration());
         assertEquals(List.of("text"), restoredIndex.getNonFilterableMetadataKeys());
+        assertEquals("CLASSIC", restored.getDefaultIndexMode());
+        assertEquals("CLASSIC", restoredIndex.getIndexMode());
         assertEquals(Map.of("old", "value"), restored.getTags());
         assertEquals(Map.of("old", "value"), restoredIndex.getTags());
     }
@@ -296,6 +299,119 @@ class S3VectorsServiceTest {
         VectorIndex index = service.createIndex("bucket", "index", 3, "float32", "cosine", List.of(),
                 encryption, Map.of(), REGION);
         assertEquals(encryption, index.getEncryptionConfiguration());
+    }
+
+    @Test
+    void aVectorBucketStartsWithTheIndexModeOfItsCreationDay() {
+        VectorBucket older = serviceAt(S3VectorsService.ENHANCED_BY_DEFAULT_SINCE.minusMillis(1))
+                .createVectorBucket("bucket", null, REGION);
+        assertEquals("CLASSIC", older.getDefaultIndexMode());
+        assertEquals("CLASSIC", service.createVectorBucket("bucket", null, REGION).getDefaultIndexMode());
+        assertEquals("CLASSIC", service.createIndex("bucket", "index", 2, "float32", "cosine", List.of(), REGION)
+                .getIndexMode());
+
+        S3VectorsService newer = serviceAt(S3VectorsService.ENHANCED_BY_DEFAULT_SINCE);
+        assertEquals("ENHANCED", newer.createVectorBucket("bucket", null, REGION).getDefaultIndexMode());
+        assertEquals("ENHANCED", newer.createIndex("bucket", "index", 2, "float32", "cosine", List.of(), REGION)
+                .getIndexMode());
+    }
+
+    @Test
+    void classicIsRefusedForAVectorBucketCreatedSinceEnhancedByDefault() {
+        S3VectorsService newer = serviceAt(S3VectorsService.ENHANCED_BY_DEFAULT_SINCE);
+        newer.createVectorBucket("bucket", null, REGION);
+        newer.createIndex("bucket", "index", 2, "float32", "cosine", List.of(), REGION);
+
+        for (AwsException error : List.of(
+                assertThrows(AwsException.class, () -> newer.updateIndexMode("bucket", "index", "CLASSIC", REGION)),
+                assertThrows(AwsException.class,
+                        () -> newer.putVectorBucketDefaultIndexMode("bucket", "CLASSIC", REGION)))) {
+            assertEquals("ValidationException", error.getErrorCode());
+            assertEquals(400, error.getHttpStatus());
+        }
+        newer.updateIndexMode("bucket", "index", "ENHANCED", REGION);
+        newer.putVectorBucketDefaultIndexMode("bucket", "ENHANCED", REGION);
+        assertEquals("ENHANCED", newer.getVectorBucket("bucket", REGION).getDefaultIndexMode());
+        assertEquals("ENHANCED", newer.getIndex("bucket", "index", REGION).getIndexMode());
+    }
+
+    @Test
+    void theIndexModesOfAnOlderVectorBucketChangeOneByOne() {
+        service.createVectorBucket("bucket", null, REGION);
+        service.createIndex("bucket", "first", 2, "float32", "cosine", List.of(), REGION);
+
+        service.putVectorBucketDefaultIndexMode("bucket", "ENHANCED", REGION);
+        assertEquals("ENHANCED", service.getVectorBucket("bucket", REGION).getDefaultIndexMode());
+        assertEquals("CLASSIC", service.getIndex("bucket", "first", REGION).getIndexMode());
+        assertEquals("ENHANCED", service.createIndex("bucket", "second", 2, "float32", "cosine", List.of(), REGION)
+                .getIndexMode());
+
+        service.updateIndexMode("bucket", "first", "ENHANCED", REGION);
+        service.updateIndexMode("bucket", "second", "CLASSIC", REGION);
+        assertEquals("ENHANCED", service.getIndex("bucket", "first", REGION).getIndexMode());
+        assertEquals("CLASSIC", service.getIndex("bucket", "second", REGION).getIndexMode());
+        assertEquals("ENHANCED", service.getVectorBucket("bucket", REGION).getDefaultIndexMode());
+
+        service.putVectorBucketDefaultIndexMode("bucket", "CLASSIC", REGION);
+        assertEquals("CLASSIC", service.getVectorBucket("bucket", REGION).getDefaultIndexMode());
+        assertEquals("ENHANCED", service.getIndex("bucket", "first", REGION).getIndexMode());
+        assertEquals("NotFoundException", assertThrows(AwsException.class,
+                () -> service.updateIndexMode("bucket", "missing", "ENHANCED", REGION)).getErrorCode());
+        assertEquals("NotFoundException", assertThrows(AwsException.class,
+                () -> service.putVectorBucketDefaultIndexMode("missing", "ENHANCED", REGION)).getErrorCode());
+    }
+
+    /** A bucket and its indexes an older Floci stored without an index mode take the one of the bucket's day. */
+    @ParameterizedTest
+    @CsvSource({"2026-09-29T23:59:59Z,CLASSIC", "2026-09-30T00:00:00Z,ENHANCED"})
+    void aStoredVectorBucketWithoutIndexModesTakesTheOneOfItsCreationDay(Instant created, String indexMode) {
+        String bucketArn = "arn:aws:s3vectors:us-east-1:000000000000:bucket/legacy";
+        VectorBucket legacy = new VectorBucket("legacy", bucketArn, Map.of("sseType", "AES256"));
+        legacy.setCreationTime(created);
+        legacy.getIndexes().put("index",
+                new VectorIndex("index", bucketArn + "/index/index", "legacy", 2, "float32", "cosine"));
+        S3VectorsService upgraded = storing(legacy);
+
+        assertEquals(indexMode, upgraded.getVectorBucket("legacy", REGION).getDefaultIndexMode());
+        assertEquals(indexMode, upgraded.getIndex("legacy", "index", REGION).getIndexMode());
+        assertEquals(indexMode, upgraded.listIndexes("legacy", REGION).getFirst().getIndexMode());
+    }
+
+    @Test
+    void aQueryIsReadInItsQueryModeOrInTheIndexsOwn() {
+        service.createVectorBucket("bucket", null, REGION);
+        service.createIndex("bucket", "index", 2, "float32", "cosine", List.of(), REGION);
+        service.putVectors("bucket", "index", List.of(
+                new VectorData("guide", List.of(1.0f, 0.0f), Map.of("title", "Maintenance guide")),
+                new VectorData("notes", List.of(0.0f, 1.0f), Map.of("title", "Release notes"))), REGION);
+        List<Float> query = List.of(1.0f, 0.0f);
+        Map<String, Object> startsWith = Map.of("title", Map.of("$startsWith", "Maint"));
+
+        for (String queryMode : Arrays.asList(null, "CLASSIC")) {
+            assertEquals("ValidationException", assertThrows(AwsException.class,
+                    () -> service.queryVectors("bucket", "index", query, startsWith, queryMode, 10, REGION))
+                    .getErrorCode());
+        }
+        assertEquals(List.of("guide"), keys(service.queryVectors("bucket", "index", query, startsWith, "ENHANCED",
+                10, REGION)));
+        assertEquals("CLASSIC", service.getIndex("bucket", "index", REGION).getIndexMode());
+
+        service.updateIndexMode("bucket", "index", "ENHANCED", REGION);
+        assertEquals(List.of("guide"), keys(service.queryVectors("bucket", "index", query, startsWith, 10, REGION)));
+        AwsException classicQuery = assertThrows(AwsException.class, () -> service.queryVectors("bucket", "index",
+                query, Map.of("title", "Release notes"), "CLASSIC", 10, REGION));
+        assertEquals("ValidationException", classicQuery.getErrorCode());
+        assertEquals(400, classicQuery.getHttpStatus());
+    }
+
+    private static List<String> keys(List<S3VectorsService.QueryResult> results) {
+        return results.stream().map(result -> result.getVector().getKey()).toList();
+    }
+
+    /** A service over an empty store whose clock stands at {@code time}. */
+    private static S3VectorsService serviceAt(Instant time) {
+        return new S3VectorsService(inMemoryFactory(), new RegionResolver(REGION, "000000000000"),
+                Clock.fixed(time, ZoneOffset.UTC));
     }
 
     @Test

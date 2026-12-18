@@ -11,8 +11,8 @@ shape, so the AWS SDK and CLI `s3vectors` clients work without modification.
 
 | Category | Operations |
 |---|---|
-| **Vector buckets** | CreateVectorBucket, GetVectorBucket, ListVectorBuckets, DeleteVectorBucket, PutVectorBucketPolicy, GetVectorBucketPolicy, DeleteVectorBucketPolicy |
-| **Indexes** | CreateIndex, GetIndex, ListIndexes, DeleteIndex |
+| **Vector buckets** | CreateVectorBucket, GetVectorBucket, ListVectorBuckets, DeleteVectorBucket, PutVectorBucketDefaultIndexMode, PutVectorBucketPolicy, GetVectorBucketPolicy, DeleteVectorBucketPolicy |
+| **Indexes** | CreateIndex, GetIndex, ListIndexes, DeleteIndex, UpdateIndexMode |
 | **Vectors** | PutVectors, GetVectors, ListVectors, DeleteVectors, QueryVectors |
 | **Tags** | TagResource, UntagResource, ListTagsForResource |
 
@@ -39,7 +39,7 @@ aws s3vectors query-vectors --vector-bucket-name my-vectors --index-name embeddi
 ## Metadata filters
 
 `QueryVectors` supports metadata filters with `$eq`, `$ne`, `$gt`, `$gte`,
-`$lt`, `$lte`, `$in`, `$nin`, and `$exists` field predicates. `$and` and `$or`
+`$lt`, `$lte`, `$startsWith`, `$in`, `$nin`, and `$exists` field predicates. `$and` and `$or`
 recursively combine filters, while multiple clauses in the same object are
 implicitly combined with AND. A scalar field value is shorthand for `$eq`.
 
@@ -52,6 +52,48 @@ aws s3vectors query-vectors --vector-bucket-name my-vectors --index-name embeddi
 
 Filters are evaluated before similarity ranking and `topK` truncation, so a
 nearer vector that does not match the filter cannot consume a result slot.
+
+`$startsWith` takes a string and matches a string value, or an element of a list of
+strings, that begins with it. It needs an `ENHANCED` query: see [Index modes](#index-modes).
+
+## Index modes
+
+An index is `CLASSIC` or `ENHANCED`. `GetIndex` returns it as `indexMode`, and
+`GetVectorBucket` returns the mode the bucket gives its new indexes as `defaultIndexMode`.
+As on AWS, a vector bucket created on or after September 30, 2026 makes `ENHANCED`
+indexes, and one created before that day makes `CLASSIC` indexes until its default is
+changed. A bucket or index stored by a Floci release without index modes takes the mode
+of the bucket's creation day when it is first read.
+
+```bash
+aws s3vectors update-index-mode --vector-bucket-name my-vectors --index-name embeddings \
+  --index-mode ENHANCED \
+  --endpoint-url http://localhost:4566
+
+aws s3vectors put-vector-bucket-default-index-mode --vector-bucket-name my-vectors \
+  --default-index-mode ENHANCED \
+  --endpoint-url http://localhost:4566
+```
+
+`UpdateIndexMode` changes one index in place: its vectors stay, and the bucket's default
+and its other indexes keep their modes. `PutVectorBucketDefaultIndexMode` changes only
+the mode of the indexes created after it. Both take `ENHANCED` for any bucket and
+`CLASSIC` only for a bucket created before September 30, 2026; `CLASSIC` for a newer
+bucket is refused with a `ValidationException`. The API reference states that rule for
+`UpdateIndexMode`, and the user guide says of such a bucket that the indexes in it cannot
+use `CLASSIC`, which Floci reads as ruling out a `CLASSIC` default too. The wording of the
+refusal is Floci's, the references giving none.
+
+`QueryVectors` reads its filter in the index's mode unless the request gives `queryMode`.
+`queryMode` `ENHANCED` on a `CLASSIC` index allows `$startsWith` for that query and
+leaves the index as it is. `queryMode` `CLASSIC` on an `ENHANCED` index is refused with a
+`ValidationException`. An `ENHANCED` query takes a filter of at most 100 constraints,
+each value the filter compares counting as one; a `CLASSIC` query has no such limit.
+
+Floci already applies a filter before ranking in both modes, so the modes return the same
+vectors for a filter both accept. The metadata size limits that differ between the modes
+are not enforced, and an index that has stored more than 2 KB of filterable metadata for a
+vector can still be set back to `CLASSIC`.
 
 ## Resource configuration
 

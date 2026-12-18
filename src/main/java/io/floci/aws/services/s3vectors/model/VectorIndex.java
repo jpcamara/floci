@@ -19,6 +19,7 @@ public class VectorIndex {
     private int dimension;
     private String dataType;
     private String distanceMetric;
+    private String indexMode;
     private Map<String, VectorData> vectors = new ConcurrentHashMap<>();
 
     public VectorIndex() {}
@@ -61,6 +62,9 @@ public class VectorIndex {
 
     public String getDistanceMetric() { return distanceMetric; }
     public void setDistanceMetric(String distanceMetric) { this.distanceMetric = distanceMetric; }
+
+    public String getIndexMode() { return indexMode; }
+    public void setIndexMode(String indexMode) { this.indexMode = indexMode; }
 
     public Map<String, VectorData> getVectors() { return vectors; }
     public void setVectors(Map<String, VectorData> vectors) { this.vectors = vectors; }

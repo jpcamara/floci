@@ -7,6 +7,7 @@ import java.math.BigDecimal;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -129,12 +130,61 @@ class S3VectorsMetadataFilterTest {
         assertValidation("tenant-a");
     }
 
+    @Test
+    void startsWithMatchesAStringPrefixInAnEnhancedQueryOnly() {
+        Map<String, Object> metadata = Map.of(
+                "title", "Maintenance guide",
+                "tags", List.of("hydraulics", "pumps"),
+                "year", 2024);
+
+        assertTrue(enhancedMatches(metadata, Map.of("title", Map.of("$startsWith", "Maint"))));
+        assertTrue(enhancedMatches(metadata, Map.of("title", Map.of("$startsWith", ""))));
+        assertTrue(enhancedMatches(metadata, Map.of("tags", Map.of("$startsWith", "pump"))));
+        assertFalse(enhancedMatches(metadata, Map.of("title", Map.of("$startsWith", "maint"))));
+        assertFalse(enhancedMatches(metadata, Map.of("title", Map.of("$startsWith", "guide"))));
+        assertFalse(enhancedMatches(metadata, Map.of("year", Map.of("$startsWith", "20"))));
+        assertFalse(enhancedMatches(metadata, Map.of("missing", Map.of("$startsWith", "Maint"))));
+
+        assertValidation(Map.of("title", Map.of("$startsWith", "Maint")));
+        assertEnhancedValidation(Map.of("title", Map.of("$startsWith", 1)));
+        assertEnhancedValidation(Map.of("title", Map.of("$startsWith", List.of("Maint"))));
+        assertEnhancedValidation(Map.of("$startsWith", "Maint"));
+    }
+
+    @Test
+    void anEnhancedQueryTakesOneHundredFilterConstraints() {
+        List<Integer> hundred = IntStream.range(0, 100).boxed().toList();
+        Map<String, Object> atTheLimit = Map.of("$or", List.of(
+                Map.of("year", Map.of("$in", hundred.subList(0, 97))),
+                Map.of("tenant", "tenant-a", "score", Map.of("$gte", 1, "$lt", 5))));
+        Map<String, Object> overTheLimit = Map.of("$and", List.of(
+                Map.of("year", Map.of("$in", hundred)),
+                Map.of("published", Map.of("$exists", true))));
+
+        assertTrue(enhancedMatches(Map.of("year", 96), atTheLimit));
+        assertEnhancedValidation(overTheLimit);
+        assertTrue(matches(Map.of("year", 99, "published", true), overTheLimit));
+    }
+
     private boolean matches(Map<String, Object> metadata, Object filter) {
-        return S3VectorsMetadataFilter.compile(filter).matches(metadata);
+        return S3VectorsMetadataFilter.compile(filter, false).matches(metadata);
+    }
+
+    private boolean enhancedMatches(Map<String, Object> metadata, Object filter) {
+        return S3VectorsMetadataFilter.compile(filter, true).matches(metadata);
     }
 
     private void assertValidation(Object filter) {
-        AwsException exception = assertThrows(AwsException.class, () -> S3VectorsMetadataFilter.compile(filter));
+        assertValidation(filter, false);
+    }
+
+    private void assertEnhancedValidation(Object filter) {
+        assertValidation(filter, true);
+    }
+
+    private void assertValidation(Object filter, boolean enhanced) {
+        AwsException exception = assertThrows(AwsException.class,
+                () -> S3VectorsMetadataFilter.compile(filter, enhanced));
         assertEquals("ValidationException", exception.getErrorCode());
         assertEquals(400, exception.getHttpStatus());
     }
