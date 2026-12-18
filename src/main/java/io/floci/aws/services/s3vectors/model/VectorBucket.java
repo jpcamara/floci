@@ -13,6 +13,7 @@ public class VectorBucket {
     private String vectorBucketName;
     private String vectorBucketArn;
     private Object encryptionConfiguration;
+    private String defaultIndexMode;
     private String policy;
     private Map<String, VectorIndex> indexes = new ConcurrentHashMap<>();
 
@@ -38,6 +39,9 @@ public class VectorBucket {
 
     public Object getEncryptionConfiguration() { return encryptionConfiguration; }
     public void setEncryptionConfiguration(Object encryptionConfiguration) { this.encryptionConfiguration = encryptionConfiguration; }
+
+    public String getDefaultIndexMode() { return defaultIndexMode; }
+    public void setDefaultIndexMode(String defaultIndexMode) { this.defaultIndexMode = defaultIndexMode; }
 
     public String getPolicy() { return policy; }
     public void setPolicy(String policy) { this.policy = policy; }

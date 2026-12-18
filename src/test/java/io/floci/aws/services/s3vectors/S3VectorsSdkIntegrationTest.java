@@ -15,10 +15,19 @@ import software.amazon.awssdk.core.document.Document;
 import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3vectors.S3VectorsClient;
+import software.amazon.awssdk.services.s3vectors.model.AnalyzerStatus;
+import software.amazon.awssdk.services.s3vectors.model.Bm25Score;
+import software.amazon.awssdk.services.s3vectors.model.ConflictException;
 import software.amazon.awssdk.services.s3vectors.model.Index;
+import software.amazon.awssdk.services.s3vectors.model.IndexMode;
+import software.amazon.awssdk.services.s3vectors.model.LanguageCode;
 import software.amazon.awssdk.services.s3vectors.model.NotFoundException;
 import software.amazon.awssdk.services.s3vectors.model.PutInputVector;
+import software.amazon.awssdk.services.s3vectors.model.QueryOutputVector;
+import software.amazon.awssdk.services.s3vectors.model.QueryText;
 import software.amazon.awssdk.services.s3vectors.model.QueryVectorsResponse;
+import software.amazon.awssdk.services.s3vectors.model.TextSearchConfiguration;
+import software.amazon.awssdk.services.s3vectors.model.TextSearchConfigurationKey;
 import software.amazon.awssdk.services.s3vectors.model.ValidationException;
 import software.amazon.awssdk.services.s3vectors.model.VectorBucket;
 import software.amazon.awssdk.services.s3vectors.model.VectorData;
@@ -280,6 +289,162 @@ class S3VectorsSdkIntegrationTest {
                 vectors.deleteVectorBucket(request -> request.vectorBucketName(name));
             }
         }
+    }
+
+    @Test
+    void indexModesAreSetAndReadThroughTheSdk() {
+        String name = "mode-vectors-" + UUID.randomUUID().toString().substring(0, 8);
+        try (S3VectorsClient vectors = vectors("us-east-1")) {
+            String bucketArn = vectors.createVectorBucket(request -> request.vectorBucketName(name)).vectorBucketArn();
+            try {
+                assertEquals(IndexMode.ENHANCED, vectors.getVectorBucket(request -> request.vectorBucketName(name))
+                        .vectorBucket().defaultIndexMode());
+                String indexArn = vectors.createIndex(request -> request.vectorBucketName(name).indexName("index")
+                        .dataType("float32").dimension(2).distanceMetric("cosine")).indexArn();
+                assertEquals(IndexMode.ENHANCED, vectors.getIndex(request -> request.indexArn(indexArn))
+                        .index().indexMode());
+
+                vectors.updateIndexMode(request -> request.indexArn(indexArn).indexMode(IndexMode.ENHANCED));
+                vectors.putVectorBucketDefaultIndexMode(request -> request.vectorBucketArn(bucketArn)
+                        .defaultIndexMode(IndexMode.ENHANCED));
+                for (ValidationException refused : List.of(
+                        assertThrows(ValidationException.class, () -> vectors.updateIndexMode(request -> request
+                                .vectorBucketName(name).indexName("index").indexMode(IndexMode.CLASSIC))),
+                        assertThrows(ValidationException.class, () -> vectors.putVectorBucketDefaultIndexMode(
+                                request -> request.vectorBucketName(name).defaultIndexMode(IndexMode.CLASSIC))),
+                        assertThrows(ValidationException.class, () -> vectors.updateIndexMode(request -> request
+                                .vectorBucketName(name).indexName("index").indexMode("FAST"))))) {
+                    assertEquals(400, refused.statusCode());
+                }
+                assertEquals(IndexMode.ENHANCED, vectors.getIndex(request -> request.indexArn(indexArn))
+                        .index().indexMode());
+
+                vectors.putVectors(request -> request.indexArn(indexArn)
+                        .vectors(PutInputVector.builder().key("guide")
+                                        .data(VectorData.builder().float32(1.0f, 0.0f).build())
+                                        .metadata(Document.fromMap(Map.of("title",
+                                                Document.fromString("Maintenance guide")))).build(),
+                                PutInputVector.builder().key("notes")
+                                        .data(VectorData.builder().float32(0.0f, 1.0f).build())
+                                        .metadata(Document.fromMap(Map.of("title",
+                                                Document.fromString("Release notes")))).build()));
+                Document startsWith = Document.fromMap(Map.of("title",
+                        Document.fromMap(Map.of("$startsWith", Document.fromString("Release")))));
+                QueryVectorsResponse result = vectors.queryVectors(request -> request.indexArn(indexArn).topK(2)
+                        .queryVector(VectorData.builder().float32(1.0f, 0.0f).build())
+                        .queryMode(IndexMode.ENHANCED).filter(startsWith));
+                assertEquals(List.of("notes"), result.vectors().stream().map(item -> item.key()).toList());
+                ValidationException classicQuery = assertThrows(ValidationException.class,
+                        () -> vectors.queryVectors(request -> request.indexArn(indexArn).topK(2)
+                                .queryVector(VectorData.builder().float32(1.0f, 0.0f).build())
+                                .queryMode(IndexMode.CLASSIC)));
+                assertEquals(400, classicQuery.statusCode());
+            } finally {
+                for (VectorIndex index : service.listIndexes(name, "us-east-1")) {
+                    vectors.deleteIndex(request -> request.vectorBucketName(name).indexName(index.getIndexName()));
+                }
+                vectors.deleteVectorBucket(request -> request.vectorBucketName(name));
+            }
+        }
+    }
+
+    /**
+     * Three vectors: for "leaking pumps" in {@code body}, analyzed as English, {@code guide} ranks before
+     * {@code faq} and {@code notes} holds neither term; from the query vector {@code [0, 1]} they are, nearest
+     * first, {@code notes}, {@code faq} and {@code guide}.
+     */
+    @Test
+    void fullTextAndHybridQueriesRunThroughTheSdk() {
+        String name = "text-vectors-" + UUID.randomUUID().toString().substring(0, 8);
+        try (S3VectorsClient vectors = vectors("us-east-1")) {
+            vectors.createVectorBucket(request -> request.vectorBucketName(name));
+            try {
+                String indexArn = vectors.createIndex(request -> request.vectorBucketName(name).indexName("index")
+                        .dataType("float32").dimension(2).distanceMetric("cosine")
+                        .metadataConfiguration(metadata -> metadata.textSearchConfigurations(
+                                TextSearchConfiguration.builder().metadataKey("body").language(LanguageCode.EN)
+                                        .build()))).indexArn();
+                assertEquals(indexArn, vectors.updateMetadataConfiguration(request -> request.indexArn(indexArn)
+                        .add(add -> add.textSearchConfigurations(
+                                TextSearchConfiguration.builder().metadataKey("title").build()))).indexArn());
+                List<TextSearchConfiguration> configurations = vectors.getIndex(request -> request
+                        .indexArn(indexArn)).index().metadataConfiguration().textSearchConfigurations();
+                assertEquals(List.of("body", "title"),
+                        configurations.stream().map(TextSearchConfiguration::metadataKey).toList());
+                assertEquals(LanguageCode.EN, configurations.getFirst().language());
+                assertNull(configurations.getLast().language());
+                assertEquals(List.of(AnalyzerStatus.ACTIVE, AnalyzerStatus.ACTIVE),
+                        configurations.stream().map(TextSearchConfiguration::status).toList());
+
+                vectors.putVectors(request -> request.indexArn(indexArn).vectors(
+                        document("guide", 1.0f, 0.0f, "Pump guide", "Replace the leaking pump seals"),
+                        document("notes", 0.0f, 1.0f, "Bearing notes", "Bearing noise"),
+                        document("faq", 0.6f, 0.8f, "Pump FAQ", "Pumps")));
+                QueryText leakingPumps = QueryText.builder().metadataKey("body").text("leaking pumps").build();
+
+                List<QueryOutputVector> fullText = vectors.queryVectors(request -> request.indexArn(indexArn)
+                        .topK(5).queryTexts(leakingPumps).returnScores(true).returnDistance(true)).vectors();
+                assertEquals(List.of("guide", "faq"), fullText.stream().map(QueryOutputVector::key).toList());
+                for (QueryOutputVector result : fullText) {
+                    assertNull(result.distance());
+                    assertNull(result.scores().fused());
+                    assertNull(result.scores().vectorDistance());
+                    assertEquals(List.of("body"),
+                            result.scores().bm25Scores().stream().map(Bm25Score::metadataKey).toList());
+                }
+                assertTrue(fullText.getFirst().scores().bm25Scores().getFirst().score()
+                        > fullText.getLast().scores().bm25Scores().getFirst().score());
+                assertTrue(fullText.getLast().scores().bm25Scores().getFirst().score() > 0);
+                assertNull(vectors.queryVectors(request -> request.indexArn(indexArn).topK(5)
+                        .queryTexts(leakingPumps)).vectors().getFirst().scores());
+
+                // Ranking two each: faq is in both rankings, guide leads the full-text one, notes the vector one.
+                List<QueryOutputVector> hybrid = vectors.queryVectors(request -> request.indexArn(indexArn).topK(2)
+                        .queryVector(VectorData.builder().float32(0.0f, 1.0f).build()).queryTexts(leakingPumps)
+                        .returnScores(true).returnDistance(true)).vectors();
+                assertEquals(List.of("faq", "guide"), hybrid.stream().map(QueryOutputVector::key).toList());
+                QueryOutputVector inBoth = hybrid.getFirst();
+                assertEquals(2.0f / 62, inBoth.scores().fused(), 1e-6f);
+                assertEquals(0.2f, inBoth.scores().vectorDistance(), 1e-6f);
+                assertEquals(0.2f, inBoth.distance(), 1e-6f);
+                assertTrue(inBoth.scores().hasBm25Scores());
+                QueryOutputVector byTextOnly = hybrid.getLast();
+                assertEquals(1.0f / 61, byTextOnly.scores().fused(), 1e-6f);
+                assertNull(byTextOnly.scores().vectorDistance());
+                assertNull(byTextOnly.distance());
+                assertTrue(byTextOnly.scores().hasBm25Scores());
+
+                assertEquals(409, assertThrows(ConflictException.class, () -> vectors.updateMetadataConfiguration(
+                        request -> request.indexArn(indexArn).add(add -> add.textSearchConfigurations(
+                                TextSearchConfiguration.builder().metadataKey("body").build())))).statusCode());
+                vectors.updateMetadataConfiguration(request -> request.vectorBucketName(name).indexName("index")
+                        .delete(delete -> delete.textSearchConfigurations(
+                                TextSearchConfigurationKey.builder().metadataKey("title").build())));
+                for (ValidationException refused : List.of(
+                        assertThrows(ValidationException.class, () -> vectors.queryVectors(request -> request
+                                .indexArn(indexArn).topK(5).queryTexts(
+                                        QueryText.builder().metadataKey("title").text("pump").build()))),
+                        assertThrows(ValidationException.class, () -> vectors.queryVectors(request -> request
+                                .indexArn(indexArn).topK(5).queryTexts(leakingPumps, leakingPumps))),
+                        assertThrows(ValidationException.class, () -> vectors.queryVectors(request -> request
+                                .indexArn(indexArn).topK(5))))) {
+                    assertEquals(400, refused.statusCode());
+                }
+            } finally {
+                for (VectorIndex index : service.listIndexes(name, "us-east-1")) {
+                    vectors.deleteIndex(request -> request.vectorBucketName(name).indexName(index.getIndexName()));
+                }
+                vectors.deleteVectorBucket(request -> request.vectorBucketName(name));
+            }
+        }
+    }
+
+    private static PutInputVector document(String key, float x, float y, String title, String body) {
+        return PutInputVector.builder().key(key)
+                .data(VectorData.builder().float32(x, y).build())
+                .metadata(Document.fromMap(Map.of("title", Document.fromString(title),
+                        "body", Document.fromString(body))))
+                .build();
     }
 
     private S3VectorsClient vectors(String region) {

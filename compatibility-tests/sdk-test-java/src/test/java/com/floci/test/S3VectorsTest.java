@@ -17,12 +17,14 @@ class S3VectorsTest {
     private static S3VectorsClient client;
     private static String bucketName;
     private static String indexName;
+    private static String textIndexName;
 
     @BeforeAll
     static void setup() {
         client = TestFixtures.s3vectorsClient();
         bucketName = TestFixtures.uniqueName("bucket");
         indexName = TestFixtures.uniqueName("index");
+        textIndexName = TestFixtures.uniqueName("text-index");
     }
 
     @AfterAll
@@ -32,6 +34,12 @@ class S3VectorsTest {
                 client.deleteIndex(DeleteIndexRequest.builder()
                         .vectorBucketName(bucketName)
                         .indexName(indexName)
+                        .build());
+            } catch (Exception ignored) {}
+            try {
+                client.deleteIndex(DeleteIndexRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .indexName(textIndexName)
                         .build());
             } catch (Exception ignored) {}
             try {
@@ -259,6 +267,229 @@ class S3VectorsTest {
                         .dimension(3)
                         .distanceMetric("invalid_metric")
                         .dataType("float32")
+                        .build()
+        )).isInstanceOf(ValidationException.class);
+    }
+
+    @Test
+    @Order(15)
+    void newVectorBucketsAndIndexesAreEnhanced() {
+        VectorBucket bucket = client.getVectorBucket(
+                GetVectorBucketRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .build()
+        ).vectorBucket();
+        assertThat(bucket.defaultIndexMode()).isEqualTo(IndexMode.ENHANCED);
+
+        Index index = client.getIndex(
+                GetIndexRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .indexName(indexName)
+                        .build()
+        ).index();
+        assertThat(index.indexMode()).isEqualTo(IndexMode.ENHANCED);
+    }
+
+    @Test
+    @Order(16)
+    void updateIndexModeAndDefaultIndexMode() {
+        client.updateIndexMode(
+                UpdateIndexModeRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .indexName(indexName)
+                        .indexMode(IndexMode.ENHANCED)
+                        .build()
+        );
+        client.putVectorBucketDefaultIndexMode(
+                PutVectorBucketDefaultIndexModeRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .defaultIndexMode(IndexMode.ENHANCED)
+                        .build()
+        );
+
+        // CLASSIC is only for an index of a vector bucket created before September 30, 2026.
+        assertThatThrownBy(() -> client.updateIndexMode(
+                UpdateIndexModeRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .indexName(indexName)
+                        .indexMode(IndexMode.CLASSIC)
+                        .build()
+        )).isInstanceOf(ValidationException.class);
+        assertThat(client.getIndex(
+                GetIndexRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .indexName(indexName)
+                        .build()
+        ).index().indexMode()).isEqualTo(IndexMode.ENHANCED);
+    }
+
+    @Test
+    @Order(17)
+    void queryVectorsWithStartsWithFilter() {
+        QueryVectorsResponse response = client.queryVectors(
+                QueryVectorsRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .indexName(indexName)
+                        .queryVector(VectorData.builder().float32(1.0f, 0.0f, 0.0f).build())
+                        .topK(5)
+                        .queryMode(IndexMode.ENHANCED)
+                        .filter(Document.fromMap(Map.of("label",
+                                Document.fromMap(Map.of("$startsWith", Document.fromString("sec"))))))
+                        .build()
+        );
+
+        assertThat(response.vectors()).singleElement()
+                .satisfies(result -> assertThat(result.key()).isEqualTo("v2"));
+
+        assertThatThrownBy(() -> client.queryVectors(
+                QueryVectorsRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .indexName(indexName)
+                        .queryVector(VectorData.builder().float32(1.0f, 0.0f, 0.0f).build())
+                        .topK(5)
+                        .queryMode(IndexMode.CLASSIC)
+                        .build()
+        )).isInstanceOf(ValidationException.class);
+    }
+
+    @Test
+    @Order(18)
+    void createIndexWithTextSearchConfigurations() {
+        client.createIndex(
+                CreateIndexRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .indexName(textIndexName)
+                        .dimension(3)
+                        .distanceMetric("cosine")
+                        .dataType("float32")
+                        .metadataConfiguration(MetadataConfiguration.builder()
+                                .textSearchConfigurations(TextSearchConfiguration.builder()
+                                        .metadataKey("body")
+                                        .language(LanguageCode.EN)
+                                        .build())
+                                .build())
+                        .build()
+        );
+
+        Index index = client.getIndex(
+                GetIndexRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .indexName(textIndexName)
+                        .build()
+        ).index();
+        assertThat(index.metadataConfiguration().textSearchConfigurations()).singleElement()
+                .satisfies(configuration -> {
+                    assertThat(configuration.metadataKey()).isEqualTo("body");
+                    assertThat(configuration.language()).isEqualTo(LanguageCode.EN);
+                    assertThat(configuration.status()).isEqualTo(AnalyzerStatus.ACTIVE);
+                });
+
+        client.putVectors(
+                PutVectorsRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .indexName(textIndexName)
+                        .vectors(
+                                PutInputVector.builder()
+                                        .key("pump")
+                                        .data(VectorData.builder().float32(1.0f, 0.0f, 0.0f).build())
+                                        .metadata(Document.fromMap(Map.of(
+                                                "body", Document.fromString("Replace the leaking pump seals"))))
+                                        .build(),
+                                PutInputVector.builder()
+                                        .key("bearing")
+                                        .data(VectorData.builder().float32(0.0f, 1.0f, 0.0f).build())
+                                        .metadata(Document.fromMap(Map.of(
+                                                "body", Document.fromString("Bearing noise"))))
+                                        .build()
+                        )
+                        .build()
+        );
+    }
+
+    @Test
+    @Order(19)
+    void queryVectorsWithFullTextSearch() {
+        QueryVectorsResponse response = client.queryVectors(
+                QueryVectorsRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .indexName(textIndexName)
+                        .queryTexts(QueryText.builder().metadataKey("body").text("pumps").build())
+                        .topK(5)
+                        .returnScores(true)
+                        .build()
+        );
+
+        assertThat(response.vectors()).singleElement().satisfies(result -> {
+            assertThat(result.key()).isEqualTo("pump");
+            assertThat(result.scores().fused()).isNull();
+            assertThat(result.scores().bm25Scores()).singleElement().satisfies(score -> {
+                assertThat(score.metadataKey()).isEqualTo("body");
+                assertThat(score.score()).isPositive();
+            });
+        });
+    }
+
+    @Test
+    @Order(20)
+    void queryVectorsWithHybridSearch() {
+        QueryVectorsResponse response = client.queryVectors(
+                QueryVectorsRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .indexName(textIndexName)
+                        .queryVector(VectorData.builder().float32(0.0f, 1.0f, 0.0f).build())
+                        .queryTexts(QueryText.builder().metadataKey("body").text("pumps").build())
+                        .topK(2)
+                        .returnScores(true)
+                        .returnDistance(true)
+                        .build()
+        );
+
+        // "pump" is in both rankings, "bearing" only in the vector search's, which it leads.
+        assertThat(response.vectors()).extracting(QueryOutputVector::key).containsExactly("pump", "bearing");
+        QueryOutputVector inBoth = response.vectors().get(0);
+        QueryOutputVector byVectorOnly = response.vectors().get(1);
+        assertThat(inBoth.scores().fused()).isGreaterThan(byVectorOnly.scores().fused());
+        assertThat(inBoth.scores().vectorDistance()).isNotNull();
+        assertThat(inBoth.scores().bm25Scores()).isNotEmpty();
+        assertThat(byVectorOnly.scores().bm25Scores()).isEmpty();
+        assertThat(byVectorOnly.distance()).isNotNull();
+    }
+
+    @Test
+    @Order(21)
+    void queryVectorsWithUnsearchableKeyIsRejected() {
+        assertThatThrownBy(() -> client.queryVectors(
+                QueryVectorsRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .indexName(textIndexName)
+                        .queryTexts(QueryText.builder().metadataKey("title").text("pumps").build())
+                        .topK(5)
+                        .build()
+        )).isInstanceOf(ValidationException.class);
+    }
+
+    @Test
+    @Order(22)
+    void updateMetadataConfigurationDeletesATextSearchConfiguration() {
+        UpdateMetadataConfigurationResponse response = client.updateMetadataConfiguration(
+                UpdateMetadataConfigurationRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .indexName(textIndexName)
+                        .delete(MetadataConfigurationDelete.builder()
+                                .textSearchConfigurations(TextSearchConfigurationKey.builder()
+                                        .metadataKey("body")
+                                        .build())
+                                .build())
+                        .build()
+        );
+        assertThat(response.indexArn()).contains(textIndexName);
+
+        assertThatThrownBy(() -> client.queryVectors(
+                QueryVectorsRequest.builder()
+                        .vectorBucketName(bucketName)
+                        .indexName(textIndexName)
+                        .queryTexts(QueryText.builder().metadataKey("body").text("pumps").build())
+                        .topK(5)
                         .build()
         )).isInstanceOf(ValidationException.class);
     }

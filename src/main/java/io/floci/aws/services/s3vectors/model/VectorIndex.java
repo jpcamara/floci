@@ -16,9 +16,11 @@ public class VectorIndex {
     private String vectorBucketName;
     private Object encryptionConfiguration;
     private List<String> nonFilterableMetadataKeys = List.of();
+    private List<TextSearchConfiguration> textSearchConfigurations = List.of();
     private int dimension;
     private String dataType;
     private String distanceMetric;
+    private String indexMode;
     private Map<String, VectorData> vectors = new ConcurrentHashMap<>();
 
     public VectorIndex() {}
@@ -53,6 +55,9 @@ public class VectorIndex {
     public List<String> getNonFilterableMetadataKeys() { return nonFilterableMetadataKeys; }
     public void setNonFilterableMetadataKeys(List<String> keys) { this.nonFilterableMetadataKeys = keys; }
 
+    public List<TextSearchConfiguration> getTextSearchConfigurations() { return textSearchConfigurations; }
+    public void setTextSearchConfigurations(List<TextSearchConfiguration> configurations) { this.textSearchConfigurations = configurations; }
+
     public int getDimension() { return dimension; }
     public void setDimension(int dimension) { this.dimension = dimension; }
 
@@ -61,6 +66,9 @@ public class VectorIndex {
 
     public String getDistanceMetric() { return distanceMetric; }
     public void setDistanceMetric(String distanceMetric) { this.distanceMetric = distanceMetric; }
+
+    public String getIndexMode() { return indexMode; }
+    public void setIndexMode(String indexMode) { this.indexMode = indexMode; }
 
     public Map<String, VectorData> getVectors() { return vectors; }
     public void setVectors(Map<String, VectorData> vectors) { this.vectors = vectors; }
